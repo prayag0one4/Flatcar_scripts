@@ -201,20 +201,36 @@ __slsa_provenance_report() {
         buildcmd="emerge-${board}"
     fi
 
-    # FIXME: Supply SDK image ID and sha256 digest along with the version tag
+    # Dynamically fetch the SDK image SHA-256 digest from GHCR
+    local sdk_version
     sdk_version=$(source /mnt/host/source/.repo/manifests/version.txt; echo "${FLATCAR_SDK_VERSION}")
 
-    # FIXME: add builder ID
-    #
-    # FIXME: The buildtype should be an URI pointing to some template
-    #   where external parameters and internal parameters could be
-    #   subsituted to build the package. This probably could be what
-    #   old buildConfig.commands used to be:
-    #
-    #   git clone "${uri}" scripts
-    #   cd scripts
-    #   git checkout "${gitCommit}"
-    #   ./run_sdk_container "${buildCmd}" "${atom}"
+    local sdk_digest="unknown"
+    local token
+    token=$(curl -s "https://ghcr.io/token?scope=repository:flatcar/flatcar-sdk-all:pull" | jq -r '.token // empty' 2>/dev/null || true)
+    if [[ -n "${token}" ]]; then
+        sdk_digest=$(curl -s -I -H "Authorization: Bearer ${token}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json" \
+            -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+            -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+            -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+            "https://ghcr.io/v2/flatcar/flatcar-sdk-all/manifests/${sdk_version}" | \
+            awk 'BEGIN {FS=": "}; tolower($1)=="docker-content-digest" {print $2}' | tr -d $'\r' 2>/dev/null || true)
+    fi
+    if [[ -z "${sdk_digest}" ]]; then
+        sdk_digest="unknown"
+    fi
+
+    # Determine Builder ID and Build Type based on SLSA specs
+    local builder_id
+    if [[ -n "${GITHUB_RUN_ID:-}" && -n "${GITHUB_REPOSITORY:-}" && -n "${GITHUB_SERVER_URL:-}" ]]; then
+        builder_id="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+    else
+        builder_id="https://ghcr.io/flatcar/flatcar-sdk-all@${sdk_digest}"
+    fi
+
+    local build_type="https://flatcar.org/buildtype/portage/v1"
+
     cat <<EOF
 {
   "_type": "https://in-toto.io/Statement/v1",
@@ -226,9 +242,9 @@ EOF
   "predicateType": "https://slsa.dev/provenance/v1",
   "predicate": {
     "buildDefinition": {
-      "buildType": "ghcr.io/flatcar/flatcar-sdk-all:${sdk_version}",
+      "buildType": "${build_type}",
       "externalParameters": {
-              "uri": "https://github.com/flatcar/scripts",
+        "uri": "https://github.com/flatcar/scripts",
         "gitCommit": { "sha1": "${scripts_hash}" },
         "buildCmd": "${buildcmd}",
         "atom": "=${CATEGORY}/${PF}"
@@ -236,13 +252,14 @@ EOF
       "resolvedDependencies": [
 EOF
     __slsa_rd_printf 'https://github.com/flatcar/scripts' 'sha1' "${scripts_hash}" ''
+    __slsa_rd_printf "https://ghcr.io/flatcar/flatcar-sdk-all" 'sha256' "${sdk_digest#sha256:}"
     __slsa_provenance_resolved_dependencies "${scripts_hash}"
     cat <<EOF
       ]
     },
     "runDetails": {
       "builder": {
-        "id": "TODO - builder ID"
+        "id": "${builder_id}"
       }
     }
   }
